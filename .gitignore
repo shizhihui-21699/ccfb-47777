@@ -16,3 +16,18 @@ node_modules/
 __pycache__/
 .venv/
 venv/
+
+# Java / Maven
+target/
+*.class
+*.jar.original
+.mvn/wrapper/maven-wrapper.jar
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# 本地运行日志
+*.log

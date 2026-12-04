@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>潮起滨江 · 拍摄通告单排期系统</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231b2230'/%3E%3Cpath d='M6 10h20v14H6z' fill='%23f5b544'/%3E%3Cpath d='M6 10l3-4h4l-2 4zm9 0l3-4h4l-2 4zm9 0l2-3v3z' fill='%23f5b544'/%3E%3Ccircle cx='16' cy='17' r='4' fill='%231b2230'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="7" fill="#1b2230"/>
+        <path d="M6 11h20v14H6z" fill="#f5b544"/>
+        <path d="M6 11l3-4h4l-2 4zm9 0l3-4h4l-2 4zm9 0l2-3v3z" fill="#f5b544"/>
+        <circle cx="16" cy="18" r="4.2" fill="#1b2230"/>
+      </svg>
+      <div class="brand-text">
+        <h1>{{ state ? state.title : '拍摄通告单系统' }}<span class="brand-sub">剧组统筹排期平台</span></h1>
+        <p>剧本 360 场 · 20 个场景地 · 16 名演员 · Java 排期引擎 + Vue 拖拽看板</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button class="btn ghost" @click="printCallsheet">🖨 打印 / 导出通告单</button>
+      <button class="btn ghost" @click="resetAll" :disabled="busy">↺ 重置数据</button>
+      <button class="btn primary" @click="runPreset('balanced')" :disabled="busy">
+        <span v-if="busy" class="spin"></span>{{ busy ? '引擎排期中…' : '⚡ 自动排期' }}
+      </button>
+    </div>
+  </header>
+
+  <section class="strategy-bar">
+    <div class="preset-group">
+      <span class="bar-label">取舍策略</span>
+      <button v-for="p in presets" :key="p.key"
+              class="chip" :class="{active: activePreset === p.key}"
+              @click="runPreset(p.key)" :disabled="busy" :title="p.desc">
+        {{ p.name }}
+      </button>
+      <button class="chip ghost-chip" @click="showWeights = !showWeights">
+        权重微调 {{ showWeights ? '▲' : '▼' }}
+      </button>
+    </div>
+    <div class="kpi-row" v-if="state">
+      <div class="kpi"><b>{{ state.metrics.days }}</b><span>拍摄日</span></div>
+      <div class="kpi"><b>{{ state.metrics.sceneCount }}</b><span>场次</span></div>
+      <div class="kpi"><b :class="{warn: state.metrics.transitions > 60}">{{ state.metrics.transitions }}</b><span>转场次数</span></div>
+      <div class="kpi"><b>{{ wan(state.metrics.actorCost) }}</b><span>演员档期费</span></div>
+      <div class="kpi"><b>{{ wan(state.metrics.totalCost) }}</b><span>预计总成本</span></div>
+      <div class="kpi" :class="{ok: state.metrics.rainCoveredDays === state.metrics.rainExtDays}">
+        <b>{{ state.metrics.rainCoveredDays }}/{{ state.metrics.rainExtDays }}</b><span>雨天替补</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="weights-panel" v-if="showWeights && state">
+    <div class="weight-item" v-for="w in weightDefs" :key="w.key">
+      <label>{{ w.label }} <em>{{ weights[w.key].toFixed(1) }}×</em></label>
+      <input type="range" min="0" max="4" step="0.1" v-model.number="weights[w.key]">
+      <p>{{ w.hint }}</p>
+    </div>
+    <div class="weight-apply">
+      <button class="btn primary" @click="applyWeights" :disabled="busy">按当前权重重新排期</button>
+      <p class="tradeoff-note">默认按真实金额同权：主演 18 万/天的档期压缩 1 天 ≈ 抵消 4 次转场（4.5 万/次）。
+        调权重即改变引擎在“连拍省转场”与“明星压档期”之间的取舍。</p>
+    </div>
+  </section>
+
+  <div class="rain-banner" v-if="state && state.lastReport">
+    <span>🌧 <b>雨天演练：</b>{{ state.lastReport.summary }}</span>
+    <button class="btn small amber" @click="weatherUndo" :disabled="busy">↩ 撤销雨天替换</button>
+  </div>
+
+  <div class="issue-strip" v-if="state">
+    <span v-for="(iss, i) in state.metrics.issues" :key="i" class="issue-pill" :class="iss.level.toLowerCase()">
+      {{ issueIcon(iss.level) }} {{ iss.message }}
+    </span>
+  </div>
+
+  <nav class="tabs">
+    <button v-for="t in tabs" :key="t.key" class="tab" :class="{active: tab === t.key}" @click="switchTab(t.key)">
+      {{ t.label }}<span class="tab-badge" v-if="t.key === 'board'">{{ state ? state.days.length : 0 }} 天</span>
+      <span class="tab-badge" v-if="t.key === 'calls'">通告单</span>
+    </button>
+  </nav>
+
+  <main class="main">
+
+    <!-- ================= 排期看板（拖拽） ================= -->
+    <section v-show="tab === 'board'" class="board-section">
+      <div class="board" v-if="state">
+        <div v-for="d in state.days" :key="'col'+d.index"
+             class="day-col"
+             :class="{'drag-over': dropHint && dropHint.day === d.index}"
+             @dragover="onDragOver($event, d)"
+             @dragleave="onDragLeave($event, d)"
+             @drop="onDrop($event, d)">
+          <header class="day-head" :class="{night: d.night}">
+            <div class="day-title">
+              <span class="day-no">D{{ d.index + 1 }}</span>
+              <span class="day-date">{{ d.date.slice(5).replace('-', '/') }} {{ d.weekday }}</span>
+              <span v-if="d.rainSwapped" class="badge rain-done" title="已执行雨天替换">雨替</span>
+            </div>
+            <div class="day-call" v-if="d.call">
+              集合 <b>{{ d.call.crewCall }}</b> · 收工 {{ d.call.crewWrap }}
+              <span v-if="d.call.lateCall" class="late-tag" :title="d.call.lateReason">🌙 夜后顺延</span>
+            </div>
+            <div class="load-track" :title="`当日工时 ${d.totalHours}h / 上限 ${state.config.dayCapacityHours}h`">
+              <i :style="{width: loadPct(d) + '%', background: loadColor(d)}"></i>
+            </div>
+            <div class="day-meta">
+              <span>{{ d.sceneIds.length }} 场 · {{ d.totalHours }}h</span>
+              <span class="meta-badges">
+                <span v-if="d.night" class="badge night">夜</span>
+                <span v-if="d.extHours > 0" class="badge ext">外 {{ d.extHours }}h</span>
+                <span v-if="d.childHours > 0" class="badge child">童 {{ d.childHours }}h</span>
+              </span>
+              <button v-if="d.extHours > 0" class="rain-btn" title="模拟该日下雨：与窗口内景替补对调"
+                      @click.stop="weatherSwap(d.index)" :disabled="busy">🌧 雨天</button>
+            </div>
+          </header>
+
+          <div class="card-list">
+            <template v-for="(sid, i) in d.sceneIds" :key="sid">
+              <div class="drop-line" v-if="dropHint && dropHint.day === d.index && dropHint.pos === i"></div>
+              <article class="scene-card"
+                       :class="{dragging: dragSceneId === sid, locked: state.locked[sid]}"
+                       draggable="true"
+                       :data-scene-id="sid"
+                       @dragstart="onDragStart($event, sid, d.index)"
+                       @dragend="onDragEnd"
+                       @click="openScene(sid)">
+                <div class="card-top">
+                  <span class="scene-no">第 {{ scene(sid).no }} 场</span>
+                  <span class="card-badges">
+                    <span class="badge" :class="scene(sid).exterior ? 'ext' : 'int'">{{ inOutLabel(scene(sid)) }}</span>
+                    <span class="badge" :class="scene(sid).night ? 'night' : 'day'">{{ lightLabel(scene(sid)) }}</span>
+                  </span>
+                  <button class="lock-btn" @click.stop="toggleLock(sid)"
+                          :title="state.locked[sid] ? '已锁定：优化时保持在本日（点击解锁）' : '锁定本场：优化时不动它'">
+                    {{ state.locked[sid] ? '🔒' : '🔓' }}
+                  </button>
+                </div>
+                <h3 class="card-title">{{ scene(sid).title }}</h3>
+                <div class="card-loc">📍 {{ locName(scene(sid).locationId) }}</div>
+                <div class="card-foot">
+                  <span class="card-hours">⏱ {{ scene(sid).hours }}h</span>
+                  <span class="card-cast" :title="castNames(sid).join('、')">
+                    {{ castNames(sid).slice(0, 2).join('、') }}{{ castNames(sid).length > 2 ? ' +' + (castNames(sid).length - 2) : '' }}
+                  </span>
+                </div>
+              </article>
+            </template>
+            <div class="drop-line" v-if="dropHint && dropHint.day === d.index && dropHint.pos === d.sceneIds.length"></div>
+            <div v-if="!d.sceneIds.length" class="empty-col">空拍摄日</div>
+          </div>
+        </div>
+
+        <div class="new-day-col"
+             :class="{'drag-over': dropHint && dropHint.day === 'new'}"
+             @dragover="onDragOverNew($event)"
+             @dragleave="dropHint = null"
+             @drop="onDropNew($event)">
+          <div class="new-day-inner">
+            <div class="plus">＋</div>
+            <p>拖到此处<br>新开拍摄日</p>
+          </div>
+        </div>
+      </div>
+      <p class="board-hint">
+        🖱 拖拽场次条到任意日期列即可改期（带插入位置指示线）；移动若超过日工时或童星时长上限会被拒绝并说明原因。
+        🔒 锁定的场次在“尊重锁定优化”时保持不动；🌧 按钮执行雨天替补演练；点击场次条查看详情与按日移动。
+      </p>
+    </section>
+
+    <!-- ================= 通告单 ================= -->
+    <section v-show="tab === 'calls'" id="calls-view" class="calls-view" v-if="state">
+      <div class="calls-intro">
+        <h2>拍摄通告单（Call Sheets）</h2>
+        <p>每日含剧组集合 / 收工时间、逐场时间轴、演员 individual call time 与现场备注；夜戏次日自动顺延 call 保证休整。</p>
+      </div>
+      <div class="call-sheet" v-for="d in state.days" :key="'sheet'+d.index">
+        <header class="cs-head">
+          <div class="cs-title">
+            <span class="cs-day">第 {{ d.index + 1 }} 拍摄日</span>
+            <span class="cs-date">{{ d.call.date }} {{ d.call.weekday }}</span>
+            <span v-if="d.call.lateCall" class="late-tag big">🌙 夜戏后晚班 call</span>
+          </div>
+          <div class="cs-times">
+            <div><label>剧组集合</label><b>{{ d.call.crewCall }}</b></div>
+            <div><label>预计收工</label><b>{{ d.call.crewWrap }}</b></div>
+          </div>
+        </header>
+        <table class="cs-table">
+          <thead>
+            <tr><th>时间</th><th>场号</th><th>内容</th><th>场景</th><th>内/外</th><th>日/夜</th><th>工时</th><th>演员</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="c in d.call.scenes" :key="c.sceneId">
+              <td class="nowrap">{{ c.start }}–{{ c.end }}</td>
+              <td class="nowrap mono">{{ c.no }}</td>
+              <td>{{ c.title }}</td>
+              <td>{{ c.locationName }}</td>
+              <td><span class="badge" :class="c.inOut === '外' ? 'ext' : 'int'">{{ c.inOut }}</span></td>
+              <td><span class="badge" :class="c.dayNight === '夜戏' ? 'night' : 'day'">{{ c.dayNight }}</span></td>
+              <td class="nowrap">{{ c.hours }}h</td>
+              <td class="cast-cell">{{ c.actorNames.join('、') }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="cs-actors">
+          <span class="cs-actors-label">演员 call：</span>
+          <span v-for="ac in d.call.actorCalls" :key="ac.actorId" class="actor-call-chip"
+                :class="{child: isChild(ac.actorId)}">
+            {{ ac.name }} <b>{{ ac.call }}</b><em>{{ ac.role }}</em>
+          </span>
+        </div>
+        <ul class="cs-notes" v-if="d.call.notes.length">
+          <li v-for="(n, i) in d.call.notes" :key="i">📋 {{ n }}</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ================= 场次库 ================= -->
+    <section v-show="tab === 'scenes'" class="scenes-view" v-if="state">
+      <div class="filter-bar">
+        <input class="search" v-model="filters.q" placeholder="搜索场号 / 剧情 / 场景 / 演员…">
+        <select v-model="filters.location"><option value="">全部场景地</option><option v-for="l in state.locations" :value="l.id">{{ l.name }}</option></select>
+        <select v-model="filters.inOut"><option value="">内/外景</option><option value="内">内景</option><option value="外">外景</option></select>
+        <select v-model="filters.light"><option value="">日/夜戏</option><option value="日">日戏</option><option value="夜">夜戏</option></select>
+        <select v-model="filters.actor"><option value="">全部演员</option><option v-for="a in state.actors" :value="a.id">{{ a.name }}（{{ a.role }}）</option></select>
+        <span class="filter-count">命中 {{ filteredScenes.length }} / {{ state.scenes.length }} 场</span>
+      </div>
+      <div class="table-scroll">
+        <table class="scene-table">
+          <thead>
+            <tr><th>场号</th><th>剧情</th><th>场景地</th><th>内/外</th><th>日/夜</th><th>工时</th><th>出场演员</th><th>排期</th><th>锁定</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="s in filteredScenes" :key="s.id" @click="openScene(s.id)" class="clickable">
+              <td class="mono">{{ s.no }}</td>
+              <td class="title-cell">{{ s.title }}</td>
+              <td>{{ locName(s.locationId) }}</td>
+              <td><span class="badge" :class="s.exterior ? 'ext' : 'int'">{{ inOutLabel(s) }}</span></td>
+              <td><span class="badge" :class="s.night ? 'night' : 'day'">{{ lightLabel(s) }}</span></td>
+              <td>{{ s.hours }}h</td>
+              <td class="cast-cell">{{ castNames(s.id).join('、') }}</td>
+              <td><span class="day-tag">D{{ dayOfScene(s.id) + 1 }}</span></td>
+              <td>{{ state.locked[s.id] ? '🔒' : '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================= 取舍分析 ================= -->
+    <section v-show="tab === 'analysis'" class="analysis-view" v-if="state">
+      <div class="analysis-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>三种排法的取舍对比</h2>
+            <button class="btn small primary" @click="loadTradeoff" :disabled="tradeoffLoading">
+              {{ tradeoffLoading ? '三策略计算中（约 8 秒）…' : (tradeoff.length ? '重新计算对比' : '运行三策略对比') }}
+            </button>
+          </div>
+          <p class="panel-desc">同一剧本、同一硬约束，仅改变引擎权重。数据由后端分别完整优化后测得。</p>
+          <div v-if="!tradeoff.length && !tradeoffLoading" class="placeholder">点击右上角按钮，并行思路下串行跑三套优化，展示“省转场”与“压明星档期”的真实交换比。</div>
+          <div class="tradeoff-cards" v-if="tradeoff.length">
+            <div v-for="r in tradeoff" :key="r.key" class="trade-card" :class="r.key">
+              <h3>{{ r.name }}</h3>
+              <p class="trade-desc">{{ r.description }}</p>
+              <div class="trade-metrics">
+                <div><label>拍摄日</label><b>{{ r.days }}</b></div>
+                <div><label>转场次数</label><b>{{ r.transitions }}</b></div>
+                <div><label>演员档期费</label><b>{{ wan(r.actorCost) }}</b></div>
+                <div><label>预计总成本</label><b>{{ wan(r.totalCost) }}</b></div>
+                <div><label>{{ r.topStarName }}档期</label><b class="star-span">{{ r.topStarSpan }} 天</b></div>
+                <div><label>雨天缺口</label><b :class="{bad: r.rainGapHours > 0}">{{ r.rainGapHours }}h</b></div>
+              </div>
+              <div class="bar-row"><span>转场</span><div class="bar"><i :style="{width: (r.transitions / 140 * 100) + '%'}"></i></div><b>{{ r.transitions }}</b></div>
+              <div class="bar-row"><span>明星档期</span><div class="bar gold"><i :style="{width: (r.topStarSpan / 45 * 100) + '%'}"></i></div><b>{{ r.topStarSpan }}天</b></div>
+            </div>
+          </div>
+          <div class="judgement" v-if="tradeoff.length">
+            <h4>统筹取舍建议（本系统的默认判断）</h4>
+            <p>默认采用 <b>均衡策略</b>：它把最高片酬的陆衍从满周期 61 天压到约 24 天（省约 660 万档期费），
+              同时把转场控制在约 38 次（接近块排序理论最小 19 次的两倍内），预计总成本反而最低。
+              若制片方更看重<b>减少转场与置景开销</b>，用「场景集中」（20 次转场、块结构最干净，但主演档期回到 31 天）；
+              若<b>主演档期/片酬是刚性红线</b>，用「明星档期优先」（男女主分别压到 23/24 天、演员费最低，但允许 130+ 次跨场景混日，转场成本上升）。
+              页面拖拽与锁定让调度员可以在自动结果上做最后人工微调。</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>演员档期成本（按天计酬 · 进组到杀青全计）</h2>
+          <div class="table-scroll cost-scroll">
+            <table class="cost-table">
+              <thead><tr><th>演员</th><th>角色</th><th>日酬</th><th>首拍</th><th>末拍</th><th>计费档期</th><th>实拍</th><th>档期费</th></tr></thead>
+              <tbody>
+                <tr v-for="a in state.metrics.actorCosts" :key="a.actorId" :class="{child: a.child}">
+                  <td><b>{{ a.name }}</b><span v-if="a.child" class="badge child">童星</span></td>
+                  <td>{{ a.role }}</td>
+                  <td class="nowrap">{{ yuan(a.dailyRate) }}/天</td>
+                  <td>D{{ a.firstDay }}</td>
+                  <td>D{{ a.lastDay }}</td>
+                  <td><b>{{ a.spanDays }}</b> 天</td>
+                  <td>{{ a.shootDays }} 天</td>
+                  <td class="cost-num">{{ yuan(a.cost) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <h2 class="second">成本构成</h2>
+          <ul class="cost-breakdown">
+            <li><span>演员档期费</span><b>{{ yuan(state.metrics.actorCost) }}</b></li>
+            <li><span>转场费（{{ state.metrics.transitions }} 次 × {{ yuan(state.config.transitionCost) }}）</span><b>{{ yuan(state.metrics.transitionCost) }}</b></li>
+            <li><span>拍摄日基础成本（{{ state.metrics.days }} 天 × {{ yuan(state.config.dayOverheadCost) }}）</span><b>{{ yuan(state.metrics.dayCost) }}</b></li>
+            <li><span>夜戏附加（{{ state.metrics.nightDays }} 个夜戏日 × {{ yuan(state.config.nightDayCost) }}）</span><b>{{ yuan(state.metrics.nightCost) }}</b></li>
+          </ul>
+        </div>
+
+        <div class="panel wide">
+          <h2>雨天替补预案（外景日 → 窗口内景配对）</h2>
+          <div class="rain-grid">
+            <div v-for="p in state.rainPlans" :key="p.dayIndex" class="rain-card" :class="{bad: !p.feasible}">
+              <div class="rain-card-head">D{{ p.dayIndex + 1 }} {{ p.date.slice(5) }}
+                <span class="badge ext">外景 {{ p.extNos.length }} 场 / {{ p.extHours }}h</span>
+                <span class="badge" :class="p.feasible ? 'ok' : 'bad'">{{ p.feasible ? '已配对替补' : '缺口 ' + p.gapHours + 'h' }}</span>
+              </div>
+              <div class="rain-pair">
+                <span class="rain-ext">外：第 {{ p.extNos.join('、') }} 场</span>
+                <span class="rain-arrow">⇄</span>
+                <span class="rain-bak">内替：第 {{ p.backupNos.join('、') }} 场（{{ p.backupHours }}h，来自 D{{ p.backupDayIndexes.map(x=>x+1).join('、D') }}）</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 场次详情弹窗 -->
+  <div class="modal-mask" v-if="selected" @click.self="selected = null">
+    <div class="modal" v-if="selectedScene">
+      <button class="modal-close" @click="selected = null">×</button>
+      <div class="modal-head">
+        <span class="scene-no big">第 {{ selectedScene.no }} 场</span>
+        <span class="badge" :class="selectedScene.exterior ? 'ext' : 'int'">{{ inOutLabel(selectedScene) }}景</span>
+        <span class="badge" :class="selectedScene.night ? 'night' : 'day'">{{ lightLabel(selectedScene) }}</span>
+        <span v-if="state.locked[selectedScene.id]" class="badge lock">🔒 已锁定</span>
+      </div>
+      <h3 class="modal-title">{{ selectedScene.title }}</h3>
+      <dl class="modal-grid">
+        <dt>场景地</dt><dd>📍 {{ locName(selectedScene.locationId) }}</dd>
+        <dt>预计工时</dt><dd>⏱ {{ selectedScene.hours }} 小时</dd>
+        <dt>当前排期</dt><dd><span class="day-tag">D{{ dayOfScene(selectedScene.id) + 1 }}</span>（{{ dayDate(dayOfScene(selectedScene.id)) }}）</dd>
+        <dt>出场演员</dt><dd>
+          <span v-for="aid in selectedScene.actorIds" :key="aid" class="cast-chip" :class="{child: actor(aid).child}">
+            {{ actor(aid).name }}<em>{{ actor(aid).role }} · {{ yuan(actor(aid).dailyRate) }}/天</em>
+          </span>
+        </dd>
+      </dl>
+      <div class="modal-actions">
+        <label class="move-label">移动到拍摄日：
+          <select :value="dayOfScene(selectedScene.id)" @change="moveSelectedTo($event.target.value)">
+            <option v-for="d in state.days" :value="d.index">D{{ d.index + 1 }} · {{ d.date.slice(5) }}（{{ d.sceneIds.length }}场）</option>
+            <option :value="state.days.length">＋ 新开拍摄日 D{{ state.days.length + 1 }}</option>
+          </select>
+        </label>
+        <button class="btn" @click="toggleLock(selectedScene.id)">{{ state.locked[selectedScene.id] ? '🔓 解除锁定' : '🔒 锁定本场' }}</button>
+        <button class="btn primary" @click="selected = null">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-wrap">
+    <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">
+      <div class="toast-text">{{ t.text }}</div>
+      <ul v-if="t.violations && t.violations.length" class="toast-v">
+        <li v-for="(v, i) in t.violations" :key="i">⚠ {{ v }}</li>
+      </ul>
+    </div>
+  </div>
+
+</div>
+<script src="/vendor/vue.global.prod.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
