@@ -16,3 +16,16 @@ node_modules/
 __pycache__/
 .venv/
 venv/
+
+# Java / Maven
+backend/target/
+*.class
+*.jar
+!.mvn/wrapper/*.jar
+
+# 前端构建产物（由 run.sh / npm run build 生成）
+frontend/dist/
+
+# 日志与系统文件
+*.log
+.DS_Store

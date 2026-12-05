@@ -1,0 +1,14 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: crew-call-scheduler
+  web:
+    resources:
+      # 同时支持 classpath:/static（打包/拷贝）与前端构建目录（mvn spring-boot:run 时）
+      static-locations: classpath:/META-INF/resources/,classpath:/resources/,classpath:/static/,classpath:/public/,file:./frontend/dist/,file:../frontend/dist/
+
+logging:
+  level:
+    com.crewcall: INFO
